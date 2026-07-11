@@ -1,23 +1,20 @@
 #!/usr/bin/env python3
 """
-off_category_map.py — OFF `categories_tags` -> one of the 17 `ItemCategory` cases.
+off_category_map.py — map OFF `categories_tags` -> one of the 17 product categories used
+by the shopping-list app.
 
-This is the OFF analog of USDA's `usda_category_map.csv`. USDA ships a FINITE set
-of ~250 category names, so that mapping is a data table. OFF's `categories_tags` is
-an OPEN, crowd-sourced taxonomy (tens of thousands of tags), so a table is impractical
-— instead this is a faithful PORT of the app's runtime resolver
-`BarcodeService.mapCategories(tags:)` (ShoppingList/Services/BarcodeService.swift).
+Open Food Facts' `categories_tags` is an OPEN, crowd-sourced taxonomy (tens of thousands
+of tags), so a static lookup table is impractical. Instead this is a faithful PORT of the
+app's runtime category resolver: the same ordered-keyword algorithm the app applies when
+it reads OFF tags online. Baking the category at build time with that same algorithm keeps
+this offline core consistent with an online OFF lookup, and enforces the app's rule that
+oils/fats map to the "grocery" category.
 
-Baking the category at build time with the SAME algorithm the online path uses keeps
-the local OFF-core layer consistent with what an online OFF lookup would have produced,
-and enforces the project's iron rule (CLAUDE.md #2): oil/fat -> grocery.
+Parity is GATED: `selftest()` asserts the same cases the app's category tests assert; if
+the app's keyword table ever changes, re-sync the table here and keep both green
+(`python3 off_category_map.py` runs the self-test standalone).
 
-Parity is GATED: `selftest()` asserts every case the Swift tests assert
-(BarcodeServiceTests: testCategoryTagMapping / testOilTagMapsToGrocery /
-testVegetableOilsTagMapsToGrocery / testCondimentAndPantryTagsMapToGrocery). If the
-Swift table ever changes, re-sync THIS table and keep the tests passing in BOTH.
-
-IMPORTANT porting invariants (verified against the Swift source):
+Porting invariants (kept identical to the app resolver):
   * OUTER loop over the keyword table (list order = priority), INNER over tags.
   * The oil/fat pre-pass runs BEFORE the keyword loop and is evaluated PER-TAG.
   * A tag is split on the character class [-_: ] (any one of hyphen/underscore/colon/space).
@@ -25,15 +22,15 @@ IMPORTANT porting invariants (verified against the Swift source):
 """
 import re
 
-# The 17 valid ItemCategory rawValues (must match enum ItemCategory in Item.swift).
+# The 17 valid product-category values (must match the app's product-category set).
 ITEM_CATEGORIES = {
     "grocery", "dairy", "meat", "fish", "vegetables", "drinks", "bakery",
     "household", "hygiene", "pharmacy", "alcohol", "pets", "frozen", "baby",
     "snacks", "home", "other",
 }
 
-# Ordered keyword table — a VERBATIM transcription of `tagCategoryMapping` in
-# BarcodeService.mapCategories(tags:). Order is load-bearing (priority = list order).
+# Ordered keyword table — a VERBATIM transcription of the app's category-keyword table.
+# Order is load-bearing (priority = list order).
 CATEGORY_RULES = [
     ("alcohol", "alcohol"), ("wine", "alcohol"), ("beer", "alcohol"), ("whisky", "alcohol"), ("vodka", "alcohol"),
     ("tomato", "vegetables"), ("cucumber", "vegetables"), ("carrot", "vegetables"), ("onion", "vegetables"),
@@ -61,7 +58,7 @@ CATEGORY_RULES = [
     ("soap", "hygiene"), ("shampoo", "hygiene"), ("hygiene", "hygiene"), ("toothpaste", "hygiene"),
     ("pharmacy", "pharmacy"), ("medicine", "pharmacy"), ("pill", "pharmacy"), ("vitamin", "pharmacy"),
     ("detergent", "household"), ("cleaner", "household"), ("household", "household"),
-    # Новые категории (Фаза 3.22)
+    # Additional categories
     ("frozen", "frozen"), ("ice-cream", "frozen"), ("pizza", "frozen"), ("dumpling", "frozen"), ("nugget", "frozen"),
     ("baby", "baby"), ("infant", "baby"), ("diaper", "baby"), ("baby-food", "baby"), ("puree", "baby"),
     ("snack", "snacks"), ("cookie", "snacks"), ("chocolate", "snacks"), ("candy", "snacks"), ("sweet", "snacks"),
@@ -73,13 +70,13 @@ _SPLIT = re.compile(r"[-_: ]")
 
 
 def _components(tag):
-    """Lowercase a tag and split on the [-_: ] character class (mirrors Swift)."""
+    """Lowercase a tag and split on the [-_: ] character class (mirrors the app resolver)."""
     return _SPLIT.split(tag.lower())
 
 
 def map_categories(tags):
-    """Faithful port of BarcodeService.mapCategories(tags:). Returns an ItemCategory
-    rawValue string, or None (unmapped). `tags` is a list like ['en:dairies','en:milks']."""
+    """Faithful port of the app's category resolver. Returns a product-category value
+    string, or None (unmapped). `tags` is a list like ['en:dairies','en:milks']."""
     # Priority pre-pass (iron rule oil/fat -> grocery), evaluated PER-TAG.
     for tag in tags:
         comps = _components(tag)
@@ -108,8 +105,8 @@ def split_tags(csv_field):
 
 
 def selftest():
-    """Assert parity with the Swift BarcodeServiceTests category assertions. Raises on
-    any mismatch so the build ABORTS rather than baking a divergent mapping."""
+    """Assert parity with the app's category tests. Raises on any mismatch so the build
+    ABORTS rather than baking a divergent mapping."""
     cases = [
         (["en:milks", "en:dairies"], "dairy"),
         (["en:carbonated-drinks", "en:beverages"], "drinks"),
@@ -142,7 +139,7 @@ def selftest():
         got = map_categories(tags)
         if got != expected:
             failures.append(f"  {tags} -> expected {expected!r}, got {got!r}")
-    # every produced value must be a valid ItemCategory rawValue (or None)
+    # every produced value must be a valid product-category value (or None)
     for _, cat in CATEGORY_RULES:
         if cat not in ITEM_CATEGORIES:
             failures.append(f"  keyword table maps to unknown category {cat!r}")
@@ -153,4 +150,4 @@ def selftest():
 
 if __name__ == "__main__":
     n = selftest()
-    print(f"[selftest] OK — {n} parity cases pass, keyword table -> valid ItemCategory rawValues")
+    print(f"[selftest] OK — {n} parity cases pass, keyword table -> valid product-category values")

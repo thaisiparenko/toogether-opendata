@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """
-build_off_core.py — build ShoppingList/Models/off_core.sqlite: the bundled, OFFLINE
-"popular core" barcode DB (Open Food Facts + sibling projects), used by
-`OFFCoreDatabase.swift` in the barcode resolution chain AFTER the USDA layer and
-BEFORE any network call.
+build_off_core.py — build off_core.sqlite: the bundled, OFFLINE "popular core" barcode DB
+(Open Food Facts + sibling projects), used by the app's offline barcode lookup, in the
+resolution chain AFTER the USDA layer and BEFORE any network call.
 
 Source: Open Food Facts (food) + Open Beauty/Pet Food/Products Facts (non-food).
 License: **ODbL** (share-alike). This is kept in a SEPARATE file from the CC0 USDA
@@ -12,14 +11,14 @@ cleanly separable (a "Collective Database", not a merged derivative). See README
 
 Pipeline:
   OFF CSV dumps (tab-separated)
-    -> duckdb: project 6 columns, GTIN-14 normalize (== USDADatabase.normalizedGTIN14),
+    -> duckdb: project 6 columns, GTIN-14 normalize (same 14-digit rule the app lookup uses),
                require a name, dedup by GTIN-14, EXCLUDE barcodes already in the bundled
                USDA DB (don't duplicate the US backbone), rank food by unique_scans_n
     -> python: clean names (collapse ws; Title-case only ALL-CAPS; keep Latin/Cyrillic-
-               script names — an en+ru app can't display pure Arabic/CJK), bake the
-               category via the faithful mapCategories port (off_category_map.py),
-               normalize cl/dl -> ml so the app's parser can read EU volumes,
-               dedup food>beauty>pet>products
+               script names — an en+ru app can't display pure Arabic/CJK), scrub stray
+               email/URL/phone spam, bake the category via the resolver port
+               (off_category_map.py), normalize cl/dl -> ml so the app's parser can read
+               EU volumes, dedup food>beauty>pet>products
     -> sqlite: products(gtin14 PK, name, category, quantity, source) WITHOUT ROWID.
 
 Config (confirmed 2026-07-04): 500k top food by unique_scans_n + all non-food.
@@ -34,17 +33,17 @@ Usage:
   # fetch fresh dumps + build:
   python3 build_off_core.py --work /tmp/off --download
 
-Output -> <work>/off_core.new.sqlite. Verify, then:
-  cp <work>/off_core.new.sqlite ShoppingList/Models/off_core.sqlite
-After ANY category change: run BarcodeServiceTests + ProductCatalogTests (both classes).
+Output -> <work>/off_core.new.sqlite. Verify, then copy it over the app's bundled
+off_core.sqlite. After ANY category change: run the app's barcode + catalog test suites.
 """
 import argparse, gzip, os, re, shutil, sqlite3, subprocess, sys
 
 import off_category_map as ocm
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-# usda_bundle.sqlite lives two levels up under ShoppingList/Models/.
-DEFAULT_USDA = os.path.normpath(os.path.join(HERE, "..", "..", "ShoppingList", "Models", "usda_bundle.sqlite"))
+# USDA dedup DB (US backbone, public domain / CC0). Override with --usda; defaults to a
+# copy placed next to this script.
+DEFAULT_USDA = os.path.join(HERE, "usda_bundle.sqlite")
 
 DUMPS = {
     # name -> (url, source_int).  source: 0=OFF food, 1=Open Beauty, 2=Open Pet Food, 3=Open Products
@@ -107,7 +106,7 @@ def displayable(name):
     return bool(_LATCYR.search(name))
 
 
-# ---- quantity: convert cl/dl -> ml so BarcodeService.parseRawQuantity (no cl/dl) can read it ----
+# ---- quantity: convert cl/dl -> ml so the app's quantity parser (no cl/dl) can read it ----
 _CLDL = re.compile(r"^([0-9]+(?:[.,][0-9]+)?)\s*(cl|dl)$", re.IGNORECASE)
 
 
@@ -123,6 +122,38 @@ def normalize_quantity(q):
         ml = val * (10 if m.group(2).lower() == "cl" else 100)
         return f"{int(ml) if ml == int(ml) else ml} ml"
     return q
+
+
+# ---- spam / third-party-PII scrub ----
+# OFF is crowd-sourced: a tiny fraction of names/quantities carry stray emails, URLs or
+# phone numbers that vandals typed into product fields. Strip them so no third-party PII
+# (already public in OFF, but not ours to re-surface) ends up in the bundle or the shown name.
+_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+# any whitespace-delimited token containing http(s):// or www. (catches broken/embedded URLs too)
+_URL = re.compile(r"(?i)\S*(?:https?://|www\.)\S*")
+_PHONE = re.compile(r"\+\d[\d\s().-]{6,}\d|\d{10,}")   # intl "+…" or a run of 10+ digits
+
+
+def _has_spam(s):
+    return bool(s) and bool(_EMAIL.search(s) or _URL.search(s) or _PHONE.search(s))
+
+
+def scrub_spam_name(name):
+    """Strip stray email/URL/phone tokens from a product name. Returns the cleaned name,
+    or None if nothing usable remains (>=2 chars incl. a real letter) — i.e. the field was
+    pure spam and the row should be dropped."""
+    if not name:
+        return None
+    s = _EMAIL.sub(" ", name)
+    s = _URL.sub(" ", s)
+    s = _PHONE.sub(" ", s)
+    s = re.sub(r"\s+", " ", s).strip(" -–—,;:")
+    return s if len(s) >= 2 and re.search(r"[A-Za-zЀ-ӿ]", s) else None
+
+
+def scrub_spam_quantity(q):
+    """Drop a quantity string that carries an email/URL/phone (vandalism); else keep it."""
+    return None if _has_spam(q) else q
 
 
 def load_usda_gtins(con, usda_path):
@@ -148,6 +179,11 @@ def _project(path, with_scans):
                     all_varchar=true, null_padding=true)
       WHERE COALESCE(NULLIF(TRIM(product_name),''), NULLIF(TRIM(generic_name),'')) IS NOT NULL
         AND length(regexp_replace(COALESCE(code,''),'[^0-9]','','g')) BETWEEN 8 AND 14
+        -- Drop GS1 restricted-circulation / in-store / OFF-internal-placeholder codes
+        -- (EAN-13 / UPC-A prefix "2"): not openly scannable global barcodes, so useless in
+        -- a scan-lookup DB — and this is where OFF vandalism (spam names) concentrates.
+        AND NOT (length(regexp_replace(COALESCE(code,''),'[^0-9]','','g')) IN (12, 13)
+                 AND regexp_replace(COALESCE(code,''),'[^0-9]','','g') LIKE '2%')
     """
 
 
@@ -216,7 +252,7 @@ def build(paths, usda_path, out, work):
     # ---- python: clean, script-filter, bake category, normalize quantity, dedup ----
     seen = set()
     out_rows = []  # (gtin14, name, category|None, quantity|None, source_int)
-    dropped_name = dropped_script = 0
+    dropped_name = dropped_script = dropped_spam = 0
 
     food_kept = 0
     for gtin14, raw_name, qty, cats in food_rows:
@@ -229,11 +265,15 @@ def build(paths, usda_path, out, work):
         if not displayable(name):
             dropped_script += 1
             continue
+        name = scrub_spam_name(name)
+        if not name:
+            dropped_spam += 1
+            continue
         if gtin14 in seen:
             continue
         seen.add(gtin14)
         out_rows.append((gtin14, name, ocm.map_categories(ocm.split_tags(cats)),
-                         normalize_quantity(qty), 0))
+                         scrub_spam_quantity(normalize_quantity(qty)), 0))
         food_kept += 1
 
     nonfood_kept = 0
@@ -246,15 +286,20 @@ def build(paths, usda_path, out, work):
             if not displayable(name):
                 dropped_script += 1
                 continue
+            name = scrub_spam_name(name)
+            if not name:
+                dropped_spam += 1
+                continue
             if gtin14 in seen:
                 continue
             seen.add(gtin14)
             out_rows.append((gtin14, name, ocm.map_categories(ocm.split_tags(cats)),
-                             normalize_quantity(qty), src))
+                             scrub_spam_quantity(normalize_quantity(qty)), src))
             nonfood_kept += 1
 
     log(f"[python] kept food={food_kept:,} non-food={nonfood_kept:,} "
-        f"(dropped: no-name={dropped_name:,}, non-Latin/Cyrillic={dropped_script:,})")
+        f"(dropped: no-name={dropped_name:,}, non-Latin/Cyrillic={dropped_script:,}, "
+        f"spam/PII={dropped_spam:,})")
     if food_kept < FOOD_TARGET:
         log(f"[WARN] only {food_kept:,} food rows (< target {FOOD_TARGET:,}); raise FOOD_OVERSELECT?")
 
@@ -294,7 +339,7 @@ def build(paths, usda_path, out, work):
     log(f"         by source (0=food 1=beauty 2=pet 3=products): {by_src}")
     log(f"         category NULL={null_cat:,} ({100*null_cat/total:.1f}%)  "
         f"quantity NULL={null_qty:,} ({100*null_qty/total:.1f}%)")
-    log(f"[done] verify, then: cp '{out}' ShoppingList/Models/off_core.sqlite")
+    log(f"[done] verify '{out}', then copy it over the app's bundled off_core.sqlite")
 
 
 def main():
