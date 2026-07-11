@@ -1,0 +1,8 @@
+# The derivative database ships as a Release asset, not in the repo tree.
+*.sqlite
+*.sqlite.gz
+# Local build working files
+/tmp/
+__pycache__/
+*.pyc
+.DS_Store
